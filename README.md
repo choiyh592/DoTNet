@@ -296,3 +296,11 @@ dotnet/
 
 `explain.py` imports `inference.py` directly instead of restating any cohort rule
 or checkpoint path of its own, so the two always describe the same model.
+
+## Citation
+If you find this work useful, please cite the following paper:
+```
+Bo Kyu Choi*, Yoonhyeok Choi*, Woo-Seok Ha, Soomi Cho, Min Kyung Chu, Kyung Min Kim, Won-Joo Kim.
+Development and External Validation of an Image–Tabular Multimodal Model Using Polysomnography Reports to Predict Long-Term Positive Airway Pressure Adherence.
+In Preparation.
+```
