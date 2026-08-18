@@ -1,0 +1,26 @@
+# Core (all stages)
+numpy
+pandas
+scikit-learn
+PyYAML
+matplotlib
+
+# extract
+PyMuPDF          # fitz: PDF -> page images
+pdfplumber       # layout-preserving text extraction
+Pillow
+colpali-engine   # ColQwen2 document-image encoder
+transformers
+
+# train / infer / explain
+torch
+tabpfn
+tabpfn-extensions
+
+# explain
+shap
+scipy
+opencv-python    # Grad-CAM overlays (stage 2)
+
+# optional: train.tune.enabled
+optuna

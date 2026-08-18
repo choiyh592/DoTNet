@@ -1,0 +1,229 @@
+# =====================================================================
+# DoTNet — unified configuration
+#
+# Every stage (extract / train / infer / explain) reads this one file.
+# Override any leaf from the command line without editing it:
+#     python -m dotnet infer --set eval.horizons='["5yr"]' --set eval.n_bootstrap=200
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Paths. Relative paths resolve against the directory this file lives in.
+# Replace with your own absolute paths, e.g.
+#   internal_csv: /home/won_ju_kim/yhchoi/PSG_260408/final_combined_data.csv
+#   external_csv: /home/won_ju_kim/yhchoi/PSG_External_260630/external_merged_v2_2.csv
+# ---------------------------------------------------------------------
+paths:
+  internal_csv:  data/internal/final_combined_data.csv
+  external_csv:  data/external/external_merged_v2_2.csv
+  # TabPFN v3 base checkpoint. A bare filename is resolved by the tabpfn package's
+  # own model directory; give an absolute path to pin a specific file.
+  tabpfn_ckpt:   tabpfn-v3-classifier-v3_20260417_binary.ckpt
+  outdir:        results
+
+# ---------------------------------------------------------------------
+# Cohort definition — applied identically to every model so the comparison
+# is like-for-like:  dropna(label) -> label in {0,1} -> Date >= date_min
+# ---------------------------------------------------------------------
+cohort:
+  id_col:      ID          # patient identifier; groups the StratifiedGroupKFold split
+  date_col:    Date
+  date_min:    "2018-01-01"   # null disables the date filter entirely
+  tabular_ignores_date_filter: false   # true reproduces the original tab_only.py cohort
+  n_splits:    5
+  seed:        42
+
+# ---------------------------------------------------------------------
+# The 26 structured PSG variables fed to TabPFN. Order matters: SHAP feature
+# names, the saved embeddings and the checkpoints all assume this ordering.
+# ---------------------------------------------------------------------
+feature_cols:
+  - SEX
+  - AGE
+  - Height
+  - Weight
+  - BMI
+  - AHI
+  - AHI_REM
+  - AHI_supine
+  - ESS
+  - SSS
+  - TST
+  - WASO
+  - REM_Episodes
+  - Total_Stage_N1_ratio
+  - Total_Stage_N2_ratio
+  - Total_Stage_N3_ratio
+  - Total_Stage_R_ratio
+  - Sleep_latency
+  - REM_sleep_latency
+  - Sleep_Efficiency
+  - Arousal_index
+  - O2_satu_nadir
+  - snoring_index
+  - No_of_desatu
+  - Min_O2_NREM
+  - Min_O2_REM
+
+# Prediction horizons. Each maps to the label column `adherence_<horizon>`.
+horizons: ["1yr", "2yr", "3yr", "4yr", "5yr"]
+
+# ---------------------------------------------------------------------
+# Model registry — where per-fold weights live and how they were built.
+#
+# num_heads is NOT inferable from tensor shapes: a wrong value loads silently
+# and computes different attention. d_model IS inferred from the checkpoint at
+# load time, so the value here is only a fallback.
+# ---------------------------------------------------------------------
+models:
+  tabular:
+    kind: tabular
+    # TabPFN is refit on each fold's training split; there are no saved weights.
+    arch: {n_estimators: 1}
+
+  image:
+    kind: image
+    ckpt_dir: checkpoints/image_only
+    ckpt_template: "best_model_label_{label}_fold_{fold}.pt"
+    arch: {embed_dim: 128, num_heads: 8}
+
+  mm_fcn:
+    kind: mm_fcn
+    ckpt_dir: checkpoints/mm_fcn
+    ckpt_template: "best_{label}_fold_{fold}.pt"
+    arch: {doc_embed_dim: 128, doc_num_heads: 8, d_model: 256, dropout: 0.0}
+
+  mm_icl:
+    kind: mm_icl
+    ckpt_dir: checkpoints/mm_icl
+    ckpt_template: "best_{label}_fold_{fold}.pt"
+    arch: {doc_embed_dim: 128, doc_num_heads: 8, d_model: 256, num_heads: 8, dropout: 0.0}
+
+# =====================================================================
+# STAGE 1 — extract   (python -m dotnet extract)
+# =====================================================================
+extract:
+  input_docx:  null                 # null => skip DOCX->PDF and use existing PDFs
+  pdf_dir:     data/internal/pdf
+  image_dir:   data/internal/images
+  out_csv:     data/internal/parsed_psg.csv
+  libreoffice: "/usr/bin/soffice"   # Windows: C:/Program Files/LibreOffice/program/soffice.exe
+
+  redact_bottom_fraction: 0.10      # white-out the bottom 10% (patient identifiers)
+  page_marker: hypnogram            # pick the last page containing this text; else the final page
+  dpi_scale: 2.0                    # 2.0 => 144 DPI
+
+  embeddings:
+    enabled:    true
+    model:      vidore/colqwen2-v0.1
+    out_dir:    data/internal/embeddings   # writes embedding_files/*.pt + embedding_index.csv
+    device:     cuda                        # cuda | cpu
+
+# =====================================================================
+# STAGE 2 — train   (python -m dotnet train)
+# =====================================================================
+train:
+  # Which models to train. Only image and mm_fcn have training code here;
+  # tabular needs none (TabPFN is refit at inference) and mm_icl checkpoints
+  # come from the separate episodic-training experiment.
+  targets: ["image", "mm_fcn"]
+
+  labels: ["adherence_1yr", "adherence_2yr", "adherence_3yr", "adherence_4yr", "adherence_5yr"]
+  save_dir: checkpoints
+  epochs: 100
+  patience: 15
+
+  # Pretrained document-pooler weights transplanted into mm_fcn (pooler.* -> doc_pooler.*).
+  # Point at the image-only checkpoint dir; null trains the pooler from scratch.
+  pretrained_image_dir: checkpoints/image_only
+
+  hparams:                        # used when tune.enabled is false
+    d_model:      256
+    dropout:      0.4154823505240593
+    lr:           0.006179582992149862
+    weight_decay: 0.014764937879310672
+    lambda_reg:   1.303714884171489    # weight on the frozen-pooler attention-drift penalty
+    batch_size:   64
+
+  tune:
+    enabled: false                # true => Optuna search, then retrain on the best trial
+    n_trials: 40
+    direction: maximize
+    metric: AUROC
+    search_space:                 # [low, high] float, or an explicit list for categoricals
+      lr:           {type: loguniform, low: 1.0e-5, high: 1.0e-2}
+      weight_decay: {type: loguniform, low: 1.0e-5, high: 1.0e-1}
+      dropout:      {type: uniform,    low: 0.0,    high: 0.5}
+      lambda_reg:   {type: uniform,    low: 0.0,    high: 2.0}
+      d_model:      {type: categorical, choices: [128, 256, 512]}
+      batch_size:   {type: categorical, choices: [16, 32, 64]}
+
+# =====================================================================
+# STAGE 3 — infer   (python -m dotnet infer)
+# =====================================================================
+eval:
+  models:   ["tabular", "image", "mm_fcn", "mm_icl"]
+  horizons: null            # null => the top-level `horizons` list
+  cohorts:  ["internal", "external"]
+
+  threshold_policy: youden          # Youden's J, selected on the fold TRAINING split only
+  report_external_optimal: true     # also report the (leaky) external-optimal threshold
+
+  # Support set used by mm_icl on the external cohort.
+  #   full_internal — the entire internal cohort (n~1132)   [study protocol]
+  #   fold_train    — that fold's training split only        [older behaviour]
+  icl_external_support: full_internal
+  icl_support_sensitivity: false    # matched-size subsampling sensitivity analysis
+  icl_matched_support_size: 906
+  icl_matched_repeats: 5
+
+  n_bootstrap: 2000
+  ece_bins: 10
+  from_cache: null          # path to a predictions/ dir => skip all model loading
+
+# =====================================================================
+# STAGE 4 — explain   (python -m dotnet explain)
+# =====================================================================
+explain:
+  model:   mm_fcn           # mm_fcn | mm_icl
+  horizon: 5yr
+  folds:   [0]              # [0,1,2,3,4] with global_n: 0 explains the whole cohort out-of-fold
+  cohort:  internal
+  outdir:  null             # null => <paths.outdir>/explain
+
+  output_scale: probability # probability | logit
+  n_background: 10          # background medoids; 0 = the FULL fold-training split
+  logit_clip: 1.0e-6
+
+  # Stage 1 — Shapley values
+  stage1_method: kernel     # kernel | permutation
+  nsamples: 512             # coalitions per patient
+  stage1_replicates: 1      # >1 gives a per-feature Monte-Carlo SD
+  global_n: 50              # patients explained; 0 = every patient in the query set
+  patient_index: null       # explain one specific row instead
+
+  # Stage 1b — interaction indices
+  interaction_mode: exact   # exact | mc | none
+  top_k: 8                  # tabular players kept in the reduced exact game
+  interaction_n: 20         # patients averaged into the interaction matrix; 0 = all
+  mc_samples: 32
+  mc_top_k: 12
+  tree_proxy: false
+
+  # Stage 2 — document saliency (Grad-CAM over the PSG report image)
+  cam: false
+  cam_prefix_tokens: 4      # ColQwen2 prompt tokens preceding the image grid
+  cam_threshold: 0.25
+  image_dir_from: embedding_files   # substring swap turning an embedding path
+  image_dir_to: images              # into its source image path
+
+  # Runtime
+  batch_size: 128
+  embed_chunk: 512
+  cache_max: 4000000        # per-patient coalition-cache ceiling (memory guard)
+  shard: 0                  # this worker's index
+  n_shards: 1               # split patients round-robin across N workers/GPUs
+  resume: true              # skip patients already written to partial/
+  dry_run: false            # print the evaluation budget and exit
+  max_evals: -1             # per-patient guard; -1 = auto, 0 = disabled
+  seed: null                # null => cohort.seed
+  verify_against_cache: true  # check recomputed probabilities against saved predictions
