@@ -165,16 +165,13 @@ eval:
   horizons: null            # null => the top-level `horizons` list
   cohorts:  ["internal", "external"]
 
-  threshold_policy: youden          # Youden's J, selected on the fold TRAINING split only
+  # The operating point is always Youden's J, selected on the fold TRAINING split.
   report_external_optimal: true     # also report the (leaky) external-optimal threshold
 
   # Support set used by mm_icl on the external cohort.
   #   full_internal — the entire internal cohort (n~1132)   [study protocol]
   #   fold_train    — that fold's training split only        [older behaviour]
   icl_external_support: full_internal
-  icl_support_sensitivity: false    # matched-size subsampling sensitivity analysis
-  icl_matched_support_size: 906
-  icl_matched_repeats: 5
 
   n_bootstrap: 2000
   ece_bins: 10

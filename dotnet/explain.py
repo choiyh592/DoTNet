@@ -319,7 +319,6 @@ class TabEmbedder:
     """
 
     def __init__(self, ev, cfg, X_supp, y_supp, device, chunk: int, log):
-        import torch
         from tabpfn_extensions import TabPFNClassifier
         from tabpfn_extensions.embedding import TabPFNEmbedding
         self.ev, self.cfg, self.device, self.chunk, self.log = ev, cfg, device, chunk, log

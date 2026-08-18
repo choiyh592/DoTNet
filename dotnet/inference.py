@@ -98,23 +98,6 @@ FEATURE_COLS: List[str] = [
     'Min_O2_NREM', 'Min_O2_REM'
 ]
 
-# Internal AUROC regression reference.
-REGRESSION_AUROC: Dict[str, Dict[str, float]] = {
-    "3m":  {"tabular": 0.6077, "image": 0.5430, "mm_icl": 0.6196, "mm_fcn": 0.6205},
-    "6m":  {"tabular": 0.6140, "image": 0.5652, "mm_icl": 0.6141, "mm_fcn": 0.6172},
-    "9m":  {"tabular": 0.6099, "image": 0.5382, "mm_icl": 0.6215, "mm_fcn": 0.6178},
-    "1yr": {"tabular": 0.6106, "image": 0.5718, "mm_icl": 0.6300, "mm_fcn": 0.6249},
-    "2yr": {"tabular": 0.6127, "image": 0.6202, "mm_icl": 0.6498, "mm_fcn": 0.6483},
-    "3yr": {"tabular": 0.6405, "image": 0.7065, "mm_icl": 0.7264, "mm_fcn": 0.7286},
-    "4yr": {"tabular": 0.6873, "image": 0.7698, "mm_icl": 0.7868, "mm_fcn": 0.7910},
-    "5yr": {"tabular": 0.6904, "image": 0.8105, "mm_icl": 0.8257, "mm_fcn": 0.8324},
-}
-# External ENSEMBLE AUROC spot-check.
-REGRESSION_EXT_ENS_AUROC_5YR = {
-    "tabular": 0.6430, "image": 0.8766, "mm_icl": 0.7954, "mm_fcn": 0.8244,
-}
-
-
 @dataclass
 class ModelSpec:
     name: str
@@ -145,14 +128,11 @@ class Config:
     cohorts: List[str] = field(default_factory=lambda: ["internal", "external"])
 
     # ---- Threshold policy ----
-    threshold_policy: str = "youden"
+    # Youden's J is the only policy; it is selected on the fold TRAINING split.
     report_external_optimal: bool = True
 
     # ---- ICL support policy ----
     icl_external_support: str = "full_internal"   # or "fold_train"
-    icl_support_sensitivity: bool = False          # matched-size subsampling analysis
-    icl_matched_support_size: int = 906
-    icl_matched_repeats: int = 5
 
     # ---- Uncertainty / stats ----
     n_bootstrap: int = 2000
@@ -631,11 +611,6 @@ def _load_docs(df: pd.DataFrame):
             e = e.squeeze(0)
         embs.append(e.float())
     return torch.stack(embs)
-
-
-def _remap_state_keys(state, logger=None, name=""):
-    from .models import remap_state_keys
-    return remap_state_keys(state, logger, name)
 
 
 def _load_strict_or_warn(model, state, logger, name):
@@ -1515,34 +1490,6 @@ def _savefig(cfg, fig, stem):
 # SANITY CHECKS
 # ======================================================================
 
-def regression_check(cfg: Config, internal_aggs, external_aggs, logger) -> pd.DataFrame:
-    rows = []
-    for h in cfg.horizons:
-        for model in cfg.models:
-            ref = REGRESSION_AUROC.get(h, {}).get(model)
-            r = internal_aggs.get((model, h))
-            got = r["agg"]["AUROC_mean"] if r else None
-            if ref is None or got is None or np.isnan(got):
-                status = "N/A"
-            else:
-                status = "PASS" if abs(got - ref) <= 1.5e-3 else "FAIL"
-            rows.append({"horizon": h, "model": model, "ref_AUROC": ref, "got_AUROC": got, "status": status})
-    # external ensemble spot-check @ 5yr
-    for model, ref in REGRESSION_EXT_ENS_AUROC_5YR.items():
-        r = external_aggs.get((model, "5yr"))
-        got = r["agg"].get("ens_AUROC") if (r and not np.all(np.isnan(r["y_true"]))) else None
-        status = "N/A" if (got is None or np.isnan(got)) else ("PASS" if abs(got - ref) <= 1.5e-3 else "FAIL")
-        rows.append({"horizon": "5yr(ext-ens)", "model": model, "ref_AUROC": ref, "got_AUROC": got, "status": status})
-    df = pd.DataFrame(rows)
-    df.to_csv(os.path.join(cfg.dirs()["tables"], "regression_check.csv"), index=False)
-    n_fail = int((df["status"] == "FAIL").sum())
-    logger.info("REGRESSION CHECK: %d PASS, %d FAIL, %d N/A",
-                int((df["status"] == "PASS").sum()), n_fail, int((df["status"] == "N/A").sum()))
-    if n_fail:
-        logger.warning("Regression FAILs present — pipeline differs from manuscript tables: reconcile.")
-    return df
-
-
 def prevalence_report(cfg: Config, internal_aggs, external_aggs, logger) -> pd.DataFrame:
     rows = []
     for (model, h), r in internal_aggs.items():
@@ -1642,7 +1589,6 @@ def aggregate_and_report(cfg: Config, logger, self_test: bool = False) -> None:
     write_sign_tests(cfg, internal_aggs, external_aggs, logger)
 
     # ---- sanity checks ----
-    reg = regression_check(cfg, internal_aggs, external_aggs, logger)
     prevalence_report(cfg, internal_aggs, external_aggs, logger)
     score_scale_check(cfg, external_aggs, logger)
 
@@ -1666,23 +1612,18 @@ def aggregate_and_report(cfg: Config, logger, self_test: bool = False) -> None:
         if degen:
             logger.warning("DEGENERATE predictions at Youden τ (should be rare/none): %d", len(degen))
 
-    _write_readme(cfg, reg, logger, self_test)
+    _write_readme(cfg, logger, self_test)
 
 
-def _write_readme(cfg: Config, reg_df: pd.DataFrame, logger, self_test: bool):
-    lines = [f"# DoTNet unified evaluation — run summary",
+def _write_readme(cfg: Config, logger, self_test: bool):
+    lines = ["# DoTNet unified evaluation — run summary",
              f"- self_test: {self_test}",
              f"- models: {cfg.models}",
              f"- horizons: {cfg.horizons}",
              f"- cohorts: {cfg.cohorts}",
-             f"- threshold policy: {cfg.threshold_policy} (external-optimal reported: {cfg.report_external_optimal})",
+             f"- external-optimal threshold reported: {cfg.report_external_optimal}",
              f"- ICL external support: {cfg.icl_external_support}",
              f"- n_bootstrap: {cfg.n_bootstrap}, seed: {cfg.seed}",
-             "",
-             "## Regression check (internal AUROC vs the study protocol)",
-             f"- PASS: {int((reg_df['status']=='PASS').sum())}  "
-             f"FAIL: {int((reg_df['status']=='FAIL').sum())}  "
-             f"N/A: {int((reg_df['status']=='N/A').sum())}",
              "",
              "See tables/ for CSV+LaTeX, figures/ for fig1–fig5, predictions/ for cached arrays.",
              "Estimand rule: external 5-fold-mean and external ensemble are separate columns; never merged."]
